@@ -140,8 +140,17 @@ class TestAuthzEndpoints:
         vui = _make_vui(mock_platform_web_service)
         env = get_test_web_env(f'/vui/platforms/my_instance_name/authz/{protected}', method='POST',
                                HTTP_AUTHORIZATION='BEARER tok')
-        resp = vui.handle_platforms_authz_agent(env, {'rpc_capabilities': ['control.install_agent']})
+        resp = vui.handle_platforms_authz_agent(env, {'rpc_capabilities': ['platform.control.install_agent']})
         assert resp.status_code == 403
+        vui._rpc.assert_not_called()
+
+    def test_status_rejects_unknown_platform_with_400(self, mock_platform_web_service):
+        vui = _make_vui(mock_platform_web_service, groups=('vui',))
+        env = get_test_web_env('/vui/platforms/unknown-platform/status', method='GET',
+                               HTTP_AUTHORIZATION='BEARER tok')
+        resp = vui.handle_platforms_status(env, {})
+        assert resp.status_code == 400
+        assert 'Unknown platform' in resp.get_data(as_text=True)
         vui._rpc.assert_not_called()
 
     def test_non_admin_cannot_read_or_grant_authz(self, mock_platform_web_service):

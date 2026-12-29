@@ -1946,6 +1946,10 @@ class VUIEndpoints:
         request_method = env.get("REQUEST_METHOD")
         platform = re.match('^/vui/platforms/([^/]+)/status/?$', path_info).groups()[0]
 
+        if request_method in ('GET', 'DELETE') and platform not in self._get_platforms():
+            return Response(json.dumps({'error': f'Unknown platform: {platform}'}), 400,
+                            content_type='application/json')
+
         if request_method == 'GET':
             try:
                 status_dict = self._get_status(platform)
