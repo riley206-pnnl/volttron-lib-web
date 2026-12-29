@@ -360,7 +360,7 @@ def test_get_agents(mock_platform_web_service, agent_state, include_hidden, expe
     assert result == expected
 
 
-@pytest.mark.parametrize("method, status", gen_response_codes(['GET']))
+@pytest.mark.parametrize("method, status", gen_response_codes(['GET'], ['POST']))
 def test_handle_platforms_agents_status_code(mock_platform_web_service, method, status):
     env = get_test_web_env('/vui/platforms/my_instance_name/agents', method=method, HTTP_AUTHORIZATION='BEARER foo')
     vui_endpoints = VUIEndpoints(mock_platform_web_service)
@@ -392,7 +392,7 @@ def test_handle_platforms_agents_response(mock_platform_web_service, platform, a
             assert '400' in response.status
 
 
-@pytest.mark.parametrize("method, status", gen_response_codes(['GET']))
+@pytest.mark.parametrize("method, status", gen_response_codes(['GET'], ['DELETE']))
 def test_handle_platforms_agents_agent_status_code(mock_platform_web_service, method, status):
     env = get_test_web_env('/vui/platforms/my_instance_name/agents/agent_vip', method=method,
                            HTTP_AUTHORIZATION='BEARER foo')

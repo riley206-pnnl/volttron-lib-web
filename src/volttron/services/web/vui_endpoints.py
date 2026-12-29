@@ -25,6 +25,7 @@
 import functools
 import fnmatch
 import hashlib
+import importlib.metadata
 import inspect
 import os
 import re
@@ -58,7 +59,7 @@ def _parse_query_params(query_string: str, allow_multiple: tuple = ()) -> dict:
 from werkzeug import Response
 
 
-from volttron.client.known_identities import CONFIGURATION_STORE, CONTROL, PLATFORM_HEALTH, PLATFORM_WEB
+from volttron.client.known_identities import AUTH, CONFIGURATION_STORE, CONTROL, PLATFORM_HEALTH, PLATFORM_WEB
 from volttron.client.vip.agent.subsystems.query import Query
 from volttron.utils.context import ClientContext
 from volttron.utils.jsonrpc import MethodNotFound, RemoteError
@@ -72,6 +73,17 @@ _log = logging.getLogger(__name__)
 
 DEFAULT_LOG_TAIL = 200
 DEFAULT_LOG_BYTES = 65536
+MAX_WHEEL_B64_BYTES = 35 * 1024 * 1024  # ~25 MB decoded wheel payload cap
+PROTECTED_AUTHZ_IDENTITIES = frozenset({
+    AUTH,
+    CONTROL,
+    'control.connection',
+    CONFIGURATION_STORE,
+    PLATFORM_WEB,
+})
+_VALID_IDENTITY_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+_VALID_LIB_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+_VALID_PUBSUB_ACCESS = frozenset({'publish', 'subscribe', 'pubsub'})
 
 
 def _forbidden_rpc_response(platform, vip_identity, method_name=None):
@@ -314,6 +326,9 @@ class VUIEndpoints:
                     'auths': {
                         'endpoint-active': False,
                     },
+                    'authz': {
+                        'endpoint-active': True,
+                    },
                     'configs': {
                         'endpoint-active': False,
                     },
@@ -331,6 +346,9 @@ class VUIEndpoints:
                     },
                     'known-hosts': {
                         'endpoint-active': False,
+                    },
+                    'libraries': {
+                        'endpoint-active': True,
                     },
                     'logs': {
                         'endpoint-active': True,
@@ -418,6 +436,10 @@ class VUIEndpoints:
             (re.compile('^/vui/platforms/[^/]+/historians/[^/]+/?$'), 'callable', self.handle_platforms_historians_historian),
             (re.compile('^/vui/platforms/[^/]+/historians/[^/]+/topics/?$'), 'callable', self.handle_platforms_historians_historian_topics),
             (re.compile('^/vui/platforms/[^/]+/historians/[^/]+/topics/.*/?$'), 'callable', self.handle_platforms_historians_historian_topics),
+            (re.compile('^/vui/platforms/[^/]+/authz/?$'), 'callable', self.handle_platforms_authz),
+            (re.compile('^/vui/platforms/[^/]+/authz/[^/]+/?$'), 'callable', self.handle_platforms_authz_agent),
+            (re.compile('^/vui/platforms/[^/]+/libraries/?$'), 'callable', self.handle_platforms_libraries),
+            (re.compile('^/vui/platforms/[^/]+/libraries/[^/]+/?$'), 'callable', self.handle_platforms_libraries_library),
             (re.compile('^/vui/platforms/[^/]+/logs/?$'), 'callable', self.handle_platforms_logs),
             (re.compile('^/vui/platforms/[^/]+/logs/[^/]+/?$'), 'callable', self.handle_platforms_logs_log),
             (re.compile('^/vui/platforms/[^/]+/packaged-configs/?$'), 'callable', self.handle_platforms_packaged_configs),
@@ -501,6 +523,73 @@ class VUIEndpoints:
                 return Response(json.dumps(self._links(path_info, agents)), 200,
                                 content_type='application/json')
 
+        elif request_method == 'POST':
+            denied = self._require_admin(env)
+            if denied is not None:
+                return denied
+            if platform not in self._get_platforms():
+                return Response(json.dumps({'error': f'Unknown platform: {platform}'}), 400,
+                                content_type='application/json')
+            if not isinstance(data, dict):
+                return Response(json.dumps({'error': 'Request body must be a JSON object.'}), 400,
+                                content_type='application/json')
+            source = str(data.get('source') or '').strip()
+            if not source or source.startswith('-'):
+                return Response(json.dumps({'error': 'A valid agent source is required (cannot start with "-").'}), 400,
+                                content_type='application/json')
+            vip_identity = str(data.get('vip_identity') or data.get('identity') or '').strip() or None
+            if vip_identity is not None and not _VALID_IDENTITY_RE.fullmatch(vip_identity):
+                return Response(json.dumps({'error': f'Invalid vip_identity: {vip_identity!r}'}), 400,
+                                content_type='application/json')
+            wheel_b64 = data.get('wheel_b64') if 'wheel_b64' in data else data.get('data')
+            if wheel_b64 is not None:
+                if not isinstance(wheel_b64, str) or len(wheel_b64) > MAX_WHEEL_B64_BYTES:
+                    return Response(json.dumps({'error': 'Wheel payload must be a base64 string within the size limit.'}),
+                                    413, content_type='application/json')
+            agent_config = data.get('agent_config')
+            if agent_config is None:
+                agent_config = {}
+            elif isinstance(agent_config, str):
+                text = agent_config.strip()
+                if not text:
+                    agent_config = {}
+                else:
+                    try:
+                        parsed_cfg = json.loads(text)
+                        if not isinstance(parsed_cfg, dict):
+                            raise ValueError('agent_config JSON must be an object')
+                        agent_config = parsed_cfg
+                    except ValueError as e:
+                        return Response(json.dumps({'error': f'Invalid agent_config: {e}'}), 400,
+                                        content_type='application/json')
+            elif not isinstance(agent_config, dict):
+                return Response(json.dumps({'error': 'agent_config must be a JSON object or JSON string.'}), 400,
+                                content_type='application/json')
+            start = bool(data.get('start', False))
+            install_options = {
+                'source': source,
+                'identity': vip_identity,
+                'start': start,
+                'data': wheel_b64,
+                'tag': (str(data.get('tag')).strip() or None) if data.get('tag') is not None else None,
+                'editable': False,
+                'force': bool(data.get('force', False)),
+                'allow_prerelease': bool(data.get('allow_prerelease', False)),
+                'agent_config': agent_config,
+            }
+            try:
+                agent_uuid = self._rpc_long(CONTROL, 'install_agent', install_options, external_platform=platform)
+                if start and agent_uuid:
+                    self._rpc(CONTROL, 'start_agent', agent_uuid, external_platform=platform)
+            except Timeout as e:
+                return Response(json.dumps({'error': f'RPC Timed Out: {e}'}), 504, content_type='application/json')
+            except RemoteError as e:
+                if _is_authorization_error(e):
+                    return _forbidden_by_platform_response(e)
+                return Response(json.dumps({'error': str(e)}), 400, content_type='application/json')
+            return Response(json.dumps({'uuid': agent_uuid, 'identity': vip_identity or source}), 201,
+                            content_type='application/json')
+
     @endpoint
     def handle_platforms_agents_running(self, env: dict, data: dict) -> Response | None:
         """
@@ -575,6 +664,28 @@ class VUIEndpoints:
             elif agent_state == 'installed' and 'rpc' in active_routes['links'].keys():
                 active_routes['links'].pop('rpc')
             return Response(json.dumps(active_routes), 200, content_type='application/json')
+
+        elif request_method == 'DELETE':
+            denied = self._require_admin(env)
+            if denied is not None:
+                return denied
+            if platform not in self._get_platforms():
+                return Response(json.dumps({'error': f'Unknown platform: {platform}'}), 400,
+                                content_type='application/json')
+            if vip_identity == self.WILDCARD_IDENTITY or not _VALID_IDENTITY_RE.fullmatch(vip_identity):
+                return Response(json.dumps({'error': f'Invalid agent identity: {vip_identity!r}'}), 400,
+                                content_type='application/json')
+            uuid = self._rpc(CONTROL, 'identity_exists', vip_identity, external_platform=platform)
+            if not uuid:
+                return Response(json.dumps({'error': f'Agent "{vip_identity}" not found.'}), 404,
+                                content_type='application/json')
+            try:
+                self._rpc(CONTROL, 'remove_agent', uuid, external_platform=platform)
+            except RemoteError as e:
+                if _is_authorization_error(e):
+                    return _forbidden_by_platform_response(e)
+                return Response(json.dumps({'error': str(e)}), 400, content_type='application/json')
+            return Response(status=204)
 
     CONFIG_RESPONSE_TYPES = ('application/json', 'text/csv', 'text/plain')
 
@@ -1538,6 +1649,290 @@ class VUIEndpoints:
             except Exception as e:
                 error = {'error': f'Failed to retrieve packaged configs: {e}'}
                 return Response(json.dumps(error), 500, content_type='application/json')
+
+    def _require_admin(self, env: dict) -> Response | None:
+        """Require the 'admin' group in addition to @endpoint's 'vui' check."""
+        groups = authorized_groups(
+            self._agent,
+            env,
+            header_only=env.get('REQUEST_METHOD') not in ('GET', 'HEAD'),
+        )
+        if 'admin' not in groups:
+            return Response(
+                json.dumps({'error': 'Administrator privileges are required for this endpoint.'}),
+                403,
+                content_type='application/json',
+            )
+        return None
+
+    def _rpc_long(self, vip_identity, method, *args, external_platform=None, timeout=300, **kwargs):
+        # Preserve unit tests that monkeypatch self._rpc directly on an instance.
+        if '_rpc' in self.__dict__:
+            return self._rpc(vip_identity, method, *args, external_platform=external_platform, **kwargs)
+        ext = {'external_platform': external_platform} if external_platform != self.local_instance_name else {}
+        return self._agent.vip.rpc.call(vip_identity, method, *args, **ext, **kwargs).get(timeout=timeout)
+
+    @staticmethod
+    def _installed_volttron_libraries() -> list[dict]:
+        seen: dict[str, dict] = {}
+        for dist in importlib.metadata.distributions():
+            name = (dist.metadata.get('Name') or '').strip() if dist.metadata else ''
+            if not name:
+                continue
+            normalized = name.lower().replace('_', '-')
+            if 'volttron-lib' in normalized:
+                seen[normalized] = {'name': name, 'version': str(dist.version or '')}
+        return [seen[key] for key in sorted(seen.keys())]
+
+    @staticmethod
+    def _read_local_authz_file() -> dict:
+        authz_path = join(ClientContext.get_volttron_home(), 'authz.json')
+        try:
+            with open(authz_path, 'r', encoding='utf-8') as fp:
+                data = json.load(fp)
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _parse_rpc_capabilities_payload(raw_list) -> tuple[dict | None, str | None]:
+        if raw_list is None:
+            return None, None
+        if not isinstance(raw_list, list):
+            return None, 'rpc_capabilities must be a list of strings.'
+        entries = []
+        for item in raw_list:
+            cap = str(item or '').strip()
+            if not cap or any(ch.isspace() for ch in cap) or '.' not in cap:
+                return None, f'Invalid RPC capability: {item!r}'
+            entries.append({'resource': cap})
+        return ({'rpc_capabilities': entries} if entries else None), None
+
+    @staticmethod
+    def _parse_pubsub_capabilities_payload(raw_list) -> tuple[dict | None, str | None]:
+        if raw_list is None:
+            return None, None
+        if not isinstance(raw_list, list):
+            return None, 'pubsub_capabilities must be a list of strings.'
+        entries = []
+        for item in raw_list:
+            spec = str(item or '').strip()
+            if ':' not in spec or any(ch.isspace() for ch in spec):
+                return None, f'Invalid PubSub capability (expected <pattern>:<publish|subscribe|pubsub>): {item!r}'
+            topic_pattern, topic_access = spec.rsplit(':', 1)
+            if not topic_pattern or topic_access not in _VALID_PUBSUB_ACCESS:
+                return None, f'Invalid PubSub capability (expected <pattern>:<publish|subscribe|pubsub>): {item!r}'
+            entries.append({'topic_pattern': topic_pattern, 'topic_access': topic_access})
+        return ({'pubsub_capabilities': entries} if entries else None), None
+
+    @staticmethod
+    def _parse_roles_payload(raw_list) -> tuple[dict | None, str | None]:
+        if raw_list is None:
+            return None, None
+        if not isinstance(raw_list, list):
+            return None, 'roles must be a list of strings.'
+        entries = []
+        for item in raw_list:
+            role = str(item or '').strip()
+            if not role or not _VALID_IDENTITY_RE.fullmatch(role):
+                return None, f'Invalid role name: {item!r}'
+            entries.append({'role_name': role})
+        return ({'agent_roles': entries} if entries else None), None
+
+    @endpoint
+    def handle_platforms_libraries(self, env: dict, data: dict) -> Response | None:
+        """Endpoints for /vui/platforms/:platform/libraries/."""
+        path_info = env.get('PATH_INFO')
+        request_method = env.get('REQUEST_METHOD')
+        platform = re.match('^/vui/platforms/([^/]+)/libraries/?$', path_info).groups()[0]
+        if platform not in self._get_platforms():
+            return Response(json.dumps({'error': f'Unknown platform: {platform}'}), 400,
+                            content_type='application/json')
+
+        if request_method == 'GET':
+            return Response(json.dumps({'libraries': self._installed_volttron_libraries()}), 200,
+                            content_type='application/json')
+
+        if request_method == 'POST':
+            denied = self._require_admin(env)
+            if denied is not None:
+                return denied
+            if not isinstance(data, dict):
+                return Response(json.dumps({'error': 'Request body must be a JSON object.'}), 400,
+                                content_type='application/json')
+            source = str(data.get('source') or '').strip()
+            if not source or source.startswith('-'):
+                return Response(json.dumps({'error': 'A valid library source is required (cannot start with "-").'}),
+                                400, content_type='application/json')
+            wheel_b64 = data.get('wheel_b64') if 'wheel_b64' in data else data.get('data')
+            if wheel_b64 is not None:
+                if not isinstance(wheel_b64, str) or len(wheel_b64) > MAX_WHEEL_B64_BYTES:
+                    return Response(json.dumps({'error': 'Wheel payload must be a base64 string within the size limit.'}),
+                                    413, content_type='application/json')
+            force = bool(data.get('force', False))
+            allow_prerelease = bool(data.get('allow_prerelease', False))
+            try:
+                result = self._rpc_long(
+                    CONTROL,
+                    'install_library',
+                    source,
+                    wheel_b64,
+                    force,
+                    allow_prerelease,
+                    external_platform=platform,
+                )
+            except Timeout as e:
+                return Response(json.dumps({'error': f'RPC Timed Out: {e}'}), 504, content_type='application/json')
+            except RemoteError as e:
+                if _is_authorization_error(e):
+                    return _forbidden_by_platform_response(e)
+                return Response(json.dumps({'error': str(e)}), 400, content_type='application/json')
+            return Response(json.dumps({'source': source, 'result': result}), 201,
+                            content_type='application/json')
+
+    @endpoint
+    def handle_platforms_libraries_library(self, env: dict, data: dict) -> Response | None:
+        """Endpoints for /vui/platforms/:platform/libraries/:library_name."""
+        path_info = env.get('PATH_INFO')
+        request_method = env.get('REQUEST_METHOD')
+        platform, library_name = re.match('^/vui/platforms/([^/]+)/libraries/([^/]+)/?$', path_info).groups()
+        if platform not in self._get_platforms():
+            return Response(json.dumps({'error': f'Unknown platform: {platform}'}), 400,
+                            content_type='application/json')
+
+        if request_method == 'DELETE':
+            denied = self._require_admin(env)
+            if denied is not None:
+                return denied
+            if not _VALID_LIB_NAME_RE.fullmatch(library_name):
+                return Response(json.dumps({'error': f'Invalid library name: {library_name!r}'}), 400,
+                                content_type='application/json')
+            try:
+                self._rpc_long(CONTROL, 'remove_library', library_name, external_platform=platform)
+            except Timeout as e:
+                return Response(json.dumps({'error': f'RPC Timed Out: {e}'}), 504, content_type='application/json')
+            except RemoteError as e:
+                if _is_authorization_error(e):
+                    return _forbidden_by_platform_response(e)
+                return Response(json.dumps({'error': str(e)}), 400, content_type='application/json')
+            return Response(status=204)
+
+    @endpoint
+    def handle_platforms_authz(self, env: dict, data: dict) -> Response | None:
+        """Endpoints for /vui/platforms/:platform/authz/."""
+        path_info = env.get('PATH_INFO')
+        request_method = env.get('REQUEST_METHOD')
+        platform = re.match('^/vui/platforms/([^/]+)/authz/?$', path_info).groups()[0]
+        if platform not in self._get_platforms():
+            return Response(json.dumps({'error': f'Unknown platform: {platform}'}), 400,
+                            content_type='application/json')
+
+        if request_method == 'GET':
+            denied = self._require_admin(env)
+            if denied is not None:
+                return denied
+            authz_data = self._read_local_authz_file() if platform == self.local_instance_name else {}
+            identities: set[str] = set()
+            if isinstance(authz_data.get('agents'), dict):
+                identities.update(str(k) for k in authz_data['agents'].keys())
+            if isinstance(authz_data.get('agent_groups'), dict):
+                for grp in authz_data['agent_groups'].values():
+                    if isinstance(grp, dict):
+                        identities.update(str(i) for i in (grp.get('identities') or []))
+            return Response(
+                json.dumps({'identities': sorted(identities), 'authz': authz_data}),
+                200,
+                content_type='application/json',
+            )
+
+    @endpoint
+    def handle_platforms_authz_agent(self, env: dict, data: dict) -> Response | None:
+        """Endpoints for /vui/platforms/:platform/authz/:identity."""
+        path_info = env.get('PATH_INFO')
+        request_method = env.get('REQUEST_METHOD')
+        platform, identity = re.match('^/vui/platforms/([^/]+)/authz/([^/]+)/?$', path_info).groups()
+        if platform not in self._get_platforms():
+            return Response(json.dumps({'error': f'Unknown platform: {platform}'}), 400,
+                            content_type='application/json')
+        if not _VALID_IDENTITY_RE.fullmatch(identity):
+            return Response(json.dumps({'error': f'Invalid identity: {identity!r}'}), 400,
+                            content_type='application/json')
+
+        if request_method == 'GET':
+            denied = self._require_admin(env)
+            if denied is not None:
+                return denied
+            try:
+                caps = self._rpc(AUTH, 'get_agent_capabilities', identity, external_platform=platform)
+            except RemoteError as e:
+                if _is_authorization_error(e):
+                    return _forbidden_by_platform_response(e)
+                caps = None
+            except Exception:
+                caps = None
+            authz_data = self._read_local_authz_file() if platform == self.local_instance_name else {}
+            return Response(
+                json.dumps({'identity': identity, 'capabilities': caps, 'authz': authz_data}),
+                200,
+                content_type='application/json',
+            )
+
+        if request_method == 'POST':
+            denied = self._require_admin(env)
+            if denied is not None:
+                return denied
+            if identity in PROTECTED_AUTHZ_IDENTITIES:
+                return Response(
+                    json.dumps({
+                        'error': (
+                            f"Modifying authorization for protected platform identity '{identity}' "
+                            "is not permitted over the web API. Use vctl authz on the platform host."
+                        )
+                    }),
+                    403,
+                    content_type='application/json',
+                )
+            if not isinstance(data, dict):
+                return Response(json.dumps({'error': 'Request body must be a JSON object.'}), 400,
+                                content_type='application/json')
+            rpc_caps, err = self._parse_rpc_capabilities_payload(data.get('rpc_capabilities'))
+            if err:
+                return Response(json.dumps({'error': err}), 400, content_type='application/json')
+            pubsub_caps, err = self._parse_pubsub_capabilities_payload(data.get('pubsub_capabilities'))
+            if err:
+                return Response(json.dumps({'error': err}), 400, content_type='application/json')
+            roles_raw = data.get('roles') if 'roles' in data else data.get('agent_roles')
+            roles, err = self._parse_roles_payload(roles_raw)
+            if err:
+                return Response(json.dumps({'error': err}), 400, content_type='application/json')
+            if not any([rpc_caps, pubsub_caps, roles]):
+                return Response(
+                    json.dumps({'error': 'Provide at least one RPC capability, PubSub capability, or role.'}),
+                    400,
+                    content_type='application/json',
+                )
+            comments = str(data.get('comments')).strip() if data.get('comments') is not None else None
+            try:
+                updated = self._rpc(
+                    AUTH,
+                    'create_or_merge_agent_authz',
+                    identity=identity,
+                    roles=roles,
+                    rpc_capabilities=rpc_caps,
+                    pubsub_capabilities=pubsub_caps,
+                    comments=comments,
+                    external_platform=platform,
+                )
+            except Timeout as e:
+                return Response(json.dumps({'error': f'RPC Timed Out: {e}'}), 504, content_type='application/json')
+            except RemoteError as e:
+                if _is_authorization_error(e):
+                    return _forbidden_by_platform_response(e)
+                return Response(json.dumps({'error': str(e)}), 400, content_type='application/json')
+            return Response(json.dumps({'identity': identity, 'updated': bool(updated)}), 200,
+                            content_type='application/json')
 
     @endpoint
     def handle_platforms_status(self, env: dict, data: dict) -> Response | None:
