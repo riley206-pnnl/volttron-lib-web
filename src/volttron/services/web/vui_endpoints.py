@@ -22,6 +22,8 @@
 # ===----------------------------------------------------------------------===
 # }}}
 
+import base64
+import binascii
 import functools
 import fnmatch
 import hashlib
@@ -59,7 +61,16 @@ def _parse_query_params(query_string: str, allow_multiple: tuple = ()) -> dict:
 from werkzeug import Response
 
 
-from volttron.client.known_identities import AUTH, CONFIGURATION_STORE, CONTROL, PLATFORM_HEALTH, PLATFORM_WEB
+from volttron.client.known_identities import (
+    AUTH,
+    CONFIGURATION_STORE,
+    CONTROL,
+    CONTROL_CONNECTION,
+    PLATFORM,
+    PLATFORM_HEALTH,
+    PLATFORM_WEB,
+    PROCESS_IDENTITIES,
+)
 from volttron.client.vip.agent.subsystems.query import Query
 from volttron.utils.context import ClientContext
 from volttron.utils.jsonrpc import MethodNotFound, RemoteError
@@ -75,15 +86,50 @@ DEFAULT_LOG_TAIL = 200
 DEFAULT_LOG_BYTES = 65536
 MAX_WHEEL_B64_BYTES = 35 * 1024 * 1024  # ~25 MB decoded wheel payload cap
 PROTECTED_AUTHZ_IDENTITIES = frozenset({
+    *PROCESS_IDENTITIES,
+    PLATFORM,
     AUTH,
     CONTROL,
-    'control.connection',
+    CONTROL_CONNECTION,
     CONFIGURATION_STORE,
     PLATFORM_WEB,
 })
 _VALID_IDENTITY_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 _VALID_LIB_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+_VALID_WHEEL_FILENAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.whl$')
 _VALID_PUBSUB_ACCESS = frozenset({'publish', 'subscribe', 'pubsub'})
+
+
+def _validate_wheel_upload(source: str, wheel_b64) -> Response | None:
+    """Guard ControlService's `wheelhouse / source` write against path traversal and malformed base64."""
+    if wheel_b64 is not None:
+        if not isinstance(wheel_b64, str) or len(wheel_b64) > MAX_WHEEL_B64_BYTES:
+            return Response(
+                json.dumps({'error': 'Wheel payload must be a base64 string within the size limit.'}),
+                413,
+                content_type='application/json',
+            )
+        if not _VALID_WHEEL_FILENAME_RE.fullmatch(source) or '..' in source:
+            return Response(
+                json.dumps({'error': 'Wheel uploads require a plain .whl filename without path separators.'}),
+                400,
+                content_type='application/json',
+            )
+        try:
+            base64.b64decode(wheel_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return Response(
+                json.dumps({'error': 'Wheel payload must be valid base64.'}),
+                400,
+                content_type='application/json',
+            )
+    elif source.endswith('.whl'):
+        return Response(
+            json.dumps({'error': 'Installing a .whl filename over the web API requires a base64 wheel_b64 payload.'}),
+            400,
+            content_type='application/json',
+        )
+    return None
 
 
 def _forbidden_rpc_response(platform, vip_identity, method_name=None):
@@ -542,10 +588,9 @@ class VUIEndpoints:
                 return Response(json.dumps({'error': f'Invalid vip_identity: {vip_identity!r}'}), 400,
                                 content_type='application/json')
             wheel_b64 = data.get('wheel_b64') if 'wheel_b64' in data else data.get('data')
-            if wheel_b64 is not None:
-                if not isinstance(wheel_b64, str) or len(wheel_b64) > MAX_WHEEL_B64_BYTES:
-                    return Response(json.dumps({'error': 'Wheel payload must be a base64 string within the size limit.'}),
-                                    413, content_type='application/json')
+            wheel_err = _validate_wheel_upload(source, wheel_b64)
+            if wheel_err is not None:
+                return wheel_err
             agent_config = data.get('agent_config')
             if agent_config is None:
                 agent_config = {}
@@ -580,7 +625,7 @@ class VUIEndpoints:
             try:
                 agent_uuid = self._rpc_long(CONTROL, 'install_agent', install_options, external_platform=platform)
                 if start and agent_uuid:
-                    self._rpc(CONTROL, 'start_agent', agent_uuid, external_platform=platform)
+                    self._rpc_long(CONTROL, 'start_agent', agent_uuid, external_platform=platform, timeout=30)
             except Timeout as e:
                 return Response(json.dumps({'error': f'RPC Timed Out: {e}'}), 504, content_type='application/json')
             except RemoteError as e:
@@ -680,7 +725,9 @@ class VUIEndpoints:
                 return Response(json.dumps({'error': f'Agent "{vip_identity}" not found.'}), 404,
                                 content_type='application/json')
             try:
-                self._rpc(CONTROL, 'remove_agent', uuid, external_platform=platform)
+                self._rpc_long(CONTROL, 'remove_agent', uuid, external_platform=platform)
+            except Timeout as e:
+                return Response(json.dumps({'error': f'RPC Timed Out: {e}'}), 504, content_type='application/json')
             except RemoteError as e:
                 if _is_authorization_error(e):
                     return _forbidden_by_platform_response(e)
@@ -1752,6 +1799,12 @@ class VUIEndpoints:
                             content_type='application/json')
 
         if request_method == 'GET':
+            if platform != self.local_instance_name:
+                return Response(
+                    json.dumps({'error': 'Listing libraries is only supported for the local platform.'}),
+                    501,
+                    content_type='application/json',
+                )
             return Response(json.dumps({'libraries': self._installed_volttron_libraries()}), 200,
                             content_type='application/json')
 
@@ -1767,10 +1820,9 @@ class VUIEndpoints:
                 return Response(json.dumps({'error': 'A valid library source is required (cannot start with "-").'}),
                                 400, content_type='application/json')
             wheel_b64 = data.get('wheel_b64') if 'wheel_b64' in data else data.get('data')
-            if wheel_b64 is not None:
-                if not isinstance(wheel_b64, str) or len(wheel_b64) > MAX_WHEEL_B64_BYTES:
-                    return Response(json.dumps({'error': 'Wheel payload must be a base64 string within the size limit.'}),
-                                    413, content_type='application/json')
+            wheel_err = _validate_wheel_upload(source, wheel_b64)
+            if wheel_err is not None:
+                return wheel_err
             force = bool(data.get('force', False))
             allow_prerelease = bool(data.get('allow_prerelease', False))
             try:
@@ -1833,7 +1885,13 @@ class VUIEndpoints:
             denied = self._require_admin(env)
             if denied is not None:
                 return denied
-            authz_data = self._read_local_authz_file() if platform == self.local_instance_name else {}
+            if platform != self.local_instance_name:
+                return Response(
+                    json.dumps({'error': 'Listing all authz entries is only supported for the local platform.'}),
+                    501,
+                    content_type='application/json',
+                )
+            authz_data = self._read_local_authz_file()
             identities: set[str] = set()
             if isinstance(authz_data.get('agents'), dict):
                 identities.update(str(k) for k in authz_data['agents'].keys())

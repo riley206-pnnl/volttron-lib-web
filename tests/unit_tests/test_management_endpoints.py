@@ -198,3 +198,33 @@ class TestAuthzEndpoints:
                                HTTP_AUTHORIZATION='BEARER tok')
         resp = vui.handle_platforms_authz_agent(env, {'pubsub_capabilities': ['/devices.*/:publish']})
         assert resp.status_code == 403
+
+
+class TestWheelUploadAndHardening:
+    @pytest.mark.parametrize('bad_source', ['../escape.whl', '/tmp/abs.whl', 'sub/dir.whl', 'a..b.whl'])
+    def test_wheel_upload_rejects_path_traversal_on_agent_and_library(self, mock_platform_web_service, bad_source):
+        vui = _make_vui(mock_platform_web_service)
+        agent_env = get_test_web_env('/vui/platforms/my_instance_name/agents', method='POST',
+                                     HTTP_AUTHORIZATION='BEARER tok')
+        lib_env = get_test_web_env('/vui/platforms/my_instance_name/libraries', method='POST',
+                                   HTTP_AUTHORIZATION='BEARER tok')
+        assert vui.handle_platforms_agents(agent_env, {'source': bad_source, 'wheel_b64': 'AAAA'}).status_code == 400
+        assert vui.handle_platforms_libraries(lib_env, {'source': bad_source, 'wheel_b64': 'AAAA'}).status_code == 400
+        vui._rpc.assert_not_called()
+
+    def test_wheel_filename_without_payload_or_invalid_b64_rejected(self, mock_platform_web_service):
+        vui = _make_vui(mock_platform_web_service)
+        env = get_test_web_env('/vui/platforms/my_instance_name/agents', method='POST',
+                               HTTP_AUTHORIZATION='BEARER tok')
+        assert vui.handle_platforms_agents(env, {'source': 'pkg-1.0-py3-none-any.whl'}).status_code == 400
+        assert vui.handle_platforms_agents(env, {'source': 'pkg-1.0-py3-none-any.whl', 'wheel_b64': '!!!not-b64!!!'}).status_code == 400
+        vui._rpc.assert_not_called()
+
+    def test_delete_agent_timeout_returns_504(self, mock_platform_web_service):
+        from gevent.timeout import Timeout
+        vui = _make_vui(mock_platform_web_service)
+        vui._rpc.side_effect = ['agent-uuid-1', Timeout(5)]
+        env = get_test_web_env('/vui/platforms/my_instance_name/agents/listener.agent', method='DELETE',
+                               HTTP_AUTHORIZATION='BEARER tok')
+        resp = vui.handle_platforms_agents_agent(env, {})
+        assert resp.status_code == 504
